@@ -44,7 +44,7 @@ jobs:
     steps:
       - name: Fork intel/ideep if needed
         env:
-          GH_TOKEN: ${{ secrets.REBASE_TOKEN_MADHU }}
+          GH_TOKEN: ${{ secrets.IDEEP_BUMP_TOKEN }}
         run: |
           set -euo pipefail
           if parent=$(gh api "repos/${IDEEP_FORK}" --jq '.parent.full_name // ""' 2>/dev/null); then
@@ -77,11 +77,11 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           submodules: false
-          token: ${{ secrets.REBASE_TOKEN_MADHU }}
+          token: ${{ secrets.IDEEP_BUMP_TOKEN }}
 
       - name: Bump mkl-dnn and push
         env:
-          GH_TOKEN: ${{ secrets.REBASE_TOKEN_MADHU }}
+          GH_TOKEN: ${{ secrets.IDEEP_BUMP_TOKEN }}
           TARGET_BRANCH: ${{ inputs.target_branch || format('onednn_{0}', inputs.onednn_ref) }}
         run: |
           set -euo pipefail
