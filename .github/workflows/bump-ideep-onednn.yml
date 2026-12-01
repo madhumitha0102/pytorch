@@ -1,11 +1,11 @@
-name: Bump oneDNN in intel/ideep
+name: Bump oneDNN in intel/ideep and PyTorch
 
 on:
   workflow_dispatch:
     inputs:
       onednn_ref:
-        description: "oneDNN tag, branch or commit SHA to bump ideep's mkl-dnn submodule to (e.g. v3.15.1)"
-        required: true
+        description: "oneDNN tag, branch or commit SHA to bump ideep's mkl-dnn submodule to (empty = latest release tag)"
+        required: false
       ideep_base:
         description: "intel/ideep branch or commit to start from"
         default: ideep_pytorch
@@ -15,15 +15,23 @@ on:
         default: madhumitha0102/ideep
         required: true
       target_branch:
-        description: "Branch on the fork to overwrite (defaults to onednn_<onednn_ref>)"
+        description: "Branch on the fork to overwrite (default: onednn_<resolved oneDNN ref>)"
         required: false
       open_pr:
         description: "Open a draft PR against intel/ideep"
         type: boolean
         default: false
+      pytorch_base:
+        description: "pytorch/pytorch branch or commit the PyTorch bump branch is based on"
+        default: main
+        required: true
+      pytorch_fork:
+        description: "PyTorch fork to push the third_party/ideep bump branch to (same branch name as on the ideep fork)"
+        default: madhumitha0102/pytorch
+        required: true
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.onednn_ref }}
+  group: ${{ github.workflow }}-${{ inputs.onednn_ref || 'latest' }}
   cancel-in-progress: false
 
 permissions:
@@ -36,11 +44,18 @@ env:
   IDEEP_BASE: ${{ inputs.ideep_base }}
   IDEEP_FORK: ${{ inputs.ideep_fork }}
   OPEN_PR: ${{ inputs.open_pr }}
+  PYTORCH_REPO: pytorch/pytorch
+  PYTORCH_BASE: ${{ inputs.pytorch_base }}
+  PYTORCH_FORK: ${{ inputs.pytorch_fork }}
 
 jobs:
   bump:
     if: github.repository_owner != 'pytorch'
     runs-on: pvc630229
+    outputs:
+      ideep_sha: ${{ steps.bump.outputs.ideep_sha }}
+      title: ${{ steps.bump.outputs.title }}
+      branch: ${{ steps.bump.outputs.branch }}
     steps:
       - name: Fork intel/ideep if needed
         env:
@@ -80,11 +95,18 @@ jobs:
           token: ${{ secrets.IDEEP_BUMP_TOKEN }}
 
       - name: Bump mkl-dnn and push
+        id: bump
         env:
           GH_TOKEN: ${{ secrets.IDEEP_BUMP_TOKEN }}
-          TARGET_BRANCH: ${{ inputs.target_branch || format('onednn_{0}', inputs.onednn_ref) }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
         run: |
           set -euo pipefail
+          if [ -z "${ONEDNN_REF}" ]; then
+            ONEDNN_REF=$(git ls-remote --tags --refs "${ONEDNN_URL}" 'v*' | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -n 1)
+            [ -n "${ONEDNN_REF}" ] || { echo "::error::Could not find a oneDNN release tag."; exit 1; }
+            echo "No onednn_ref given; using latest release ${ONEDNN_REF}."
+          fi
+          TARGET_BRANCH="${TARGET_BRANCH:-onednn_${ONEDNN_REF}}"
           case "${TARGET_BRANCH}" in
             ideep_pytorch|master|main) echo "::error::Refusing to overwrite ${TARGET_BRANCH}."; exit 1 ;;
           esac
@@ -104,8 +126,10 @@ jobs:
             exit 0
           fi
 
-          if [ "${ONEDNN_REF}" = "v${version}" ]; then
-            title="Upgrade to oneDNN v${version}"
+          if [[ "${ONEDNN_REF}" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            title="Upgrade to oneDNN ${ONEDNN_REF}"
+          elif [ "${ONEDNN_REF}" = "${new}" ]; then
+            title="Update oneDNN to commit ${new}"
           else
             title="Upgrade oneDNN to ${ONEDNN_REF} (commit ${new})"
           fi
@@ -117,9 +141,10 @@ jobs:
           {
             echo "## ${title}"
             echo "- ideep base: \`${IDEEP_BASE}\` ($(git rev-parse --short HEAD~1))"
-            echo "- mkl-dnn: \`${old}\` -> \`${new}\` (oneDNN ${version}), [oneDNN changes](${compare})"
+            echo "- mkl-dnn: \`${old}\` -> \`${new}\` (oneDNN ${ONEDNN_REF}, CMake PROJECT_VERSION ${version}), [oneDNN changes](${compare})"
             echo "- pushed $(git rev-parse --short HEAD) to [${IDEEP_FORK}:${TARGET_BRANCH}](https://github.com/${IDEEP_FORK}/tree/${TARGET_BRANCH})"
           } >> "$GITHUB_STEP_SUMMARY"
+          printf 'ideep_sha=%s\ntitle=%s\nbranch=%s\n' "$(git rev-parse HEAD)" "${title}" "${TARGET_BRANCH}" >> "$GITHUB_OUTPUT"
 
           [ "${OPEN_PR}" = "true" ] || exit 0
           git ls-remote --exit-code --heads origin "${IDEEP_BASE}" > /dev/null \
@@ -130,7 +155,44 @@ jobs:
             exit 0
           fi
           pr=$(gh pr create --repo "${IDEEP_REPO}" --base "${IDEEP_BASE}" --head "${IDEEP_FORK%%/*}:${TARGET_BRANCH}" --draft \
-            --title "${title}" --body "Bumps the mkl-dnn submodule from ${old} to ${new} (oneDNN ${version}).
+            --title "${title}" --body "Bumps the mkl-dnn submodule from ${old} to ${new} (oneDNN ${ONEDNN_REF}, CMake PROJECT_VERSION ${version}).
 
           oneDNN changes: ${compare}")
           echo "- opened draft PR: ${pr}" >> "$GITHUB_STEP_SUMMARY"
+
+  pytorch:
+    needs: bump
+    if: needs.bump.outputs.ideep_sha != ''
+    runs-on: pvc630229
+    steps:
+      - name: Bump third_party/ideep on a PyTorch branch
+        env:
+          # Needs the `workflow` scope: the branch is cut from upstream main, whose .github/workflows usually differ from the fork's.
+          GH_TOKEN: ${{ secrets.IDEEP_BUMP_TOKEN }}
+          IDEEP_SHA: ${{ needs.bump.outputs.ideep_sha }}
+          TITLE: ${{ needs.bump.outputs.title }}
+          TARGET_BRANCH: ${{ needs.bump.outputs.branch }}
+        run: |
+          set -euo pipefail
+          case "${TARGET_BRANCH}" in
+            main|viable/strict|nightly) echo "::error::Refusing to overwrite ${TARGET_BRANCH}."; exit 1 ;;
+          esac
+          # Build the commit with the Git Data API instead of cloning PyTorch; upstream objects are visible in the fork's network.
+          base=$(gh api "repos/${PYTORCH_REPO}/commits/${PYTORCH_BASE}" --jq .sha)
+          old=$(gh api "repos/${PYTORCH_REPO}/contents/third_party/ideep?ref=${base}" --jq .sha)
+          base_tree=$(gh api "repos/${PYTORCH_REPO}/git/commits/${base}" --jq .tree.sha)
+          tree=$(python3 -c 'import json, sys; print(json.dumps({"base_tree": sys.argv[1], "tree": [{"path": "third_party/ideep", "mode": "160000", "type": "commit", "sha": sys.argv[2]}]}))' \
+            "${base_tree}" "${IDEEP_SHA}" | gh api -X POST "repos/${PYTORCH_FORK}/git/trees" --input - --jq .sha)
+          commit=$(python3 -c 'import json, sys; print(json.dumps({"message": sys.argv[1], "tree": sys.argv[2], "parents": [sys.argv[3]]}))' \
+            "${TITLE}" "${tree}" "${base}" | gh api -X POST "repos/${PYTORCH_FORK}/git/commits" --input - --jq .sha)
+          if gh api "repos/${PYTORCH_FORK}/git/ref/heads/${TARGET_BRANCH}" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/${PYTORCH_FORK}/git/refs/heads/${TARGET_BRANCH}" -f sha="${commit}" -F force=true > /dev/null
+          else
+            gh api -X POST "repos/${PYTORCH_FORK}/git/refs" -f ref="refs/heads/${TARGET_BRANCH}" -f sha="${commit}" > /dev/null
+          fi
+          {
+            echo "## PyTorch: ${TITLE}"
+            echo "- base: \`${PYTORCH_REPO}@${PYTORCH_BASE}\` (${base:0:10})"
+            echo "- third_party/ideep: \`${old}\` -> \`${IDEEP_SHA}\` (only in ${IDEEP_FORK} until intel/ideep has it)"
+            echo "- pushed ${commit:0:10} to [${PYTORCH_FORK}:${TARGET_BRANCH}](https://github.com/${PYTORCH_FORK}/tree/${TARGET_BRANCH})"
+          } >> "$GITHUB_STEP_SUMMARY"
